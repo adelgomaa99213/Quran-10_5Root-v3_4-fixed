@@ -1,0 +1,254 @@
+name: Build Signed Release APK
+
+# push إلى main/master (يرفع المشروع كملف zip أو مفكوكاً) أو تشغيل يدوي من تبويب Actions
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      with_audio:
+        description: "تضمين الصوت الكامل (6236 ملفاً) — يأخذ وقتاً طويلاً أول مرة"
+        type: boolean
+        default: true
+
+# contents: write مطلوب لإنشاء/تحديث GitHub Release ورفع الـ APK إليه
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      WITH_AUDIO: ${{ github.event_name == 'push' || inputs.with_audio }}
+
+    steps:
+      - name: 1. سحب المستودع
+        uses: actions/checkout@v4
+
+      # ------------------------------------------------------------------
+      # أي ملف .zip في جذر المستودع (أيّ اسم): الأحدث يُفك ويُنسخ للجذر.
+      # يدعم المجلدات المتداخلة (Root/Quran-10.5Root/...) بالبحث عن settings.gradle(.kts).
+      # إن لم يوجد zip يُستخدم المشروع المفكوك كما هو.
+      # ------------------------------------------------------------------
+      - name: 2. فك ضغط المشروع (إن وُجد zip في الجذر)
+        shell: bash
+        run: |
+          shopt -s nullglob
+          zips=( ./*.zip )
+          if [ ${#zips[@]} -eq 0 ]; then
+            echo "لا يوجد ملف zip في الجذر — سيُبنى المشروع الموجود في المستودع"
+          else
+            ZIP="$(ls -t -- ./*.zip | head -1)"
+            echo "ملف المشروع: $ZIP (من أصل ${#zips[@]} ملف zip)"
+            rm -rf _unz && mkdir -p _unz
+            unzip -q -o "$ZIP" -d _unz
+            rm -rf _unz/__MACOSX
+            # أقرب settings.gradle(.kts) للجذر = جذر المشروع الحقيقي
+            SETTINGS="$(find _unz -maxdepth 8 \( -name settings.gradle.kts -o -name settings.gradle \) -print \
+              | awk '{ print gsub("/","/") " " $0 }' | sort -n | head -1 | cut -d' ' -f2-)"
+            if [ -z "$SETTINGS" ]; then
+              echo "::error::لم أجد settings.gradle(.kts) داخل $ZIP — تأكد أن الـ zip يحتوي المشروع كاملاً"
+              exit 1
+            fi
+            SRC="$(dirname "$SETTINGS")"
+            echo "جذر المشروع داخل الأرشيف: $SRC"
+            # .github لا يُنسخ: ملف الـ workflow الحالي في المستودع هو المرجع
+            rsync -a --exclude='.github' --exclude='.git' "$SRC"/ ./
+            rm -rf _unz
+          fi
+          if [ ! -f settings.gradle.kts ] && [ ! -f settings.gradle ]; then
+            echo "::error::settings.gradle(.kts) غير موجود في جذر المستودع بعد الإعداد"
+            exit 1
+          fi
+          [ -d app ] || { echo "::error::مجلد app/ غير موجود في جذر المشروع"; exit 1; }
+          [ -f gradlew ] && chmod +x ./gradlew || true
+          echo "تم تجهيز المشروع: $(find app/src/main -type f | wc -l) ملفاً في app/src/main"
+
+      - name: 3. قراءة رقم الإصدار (version.properties)
+        shell: bash
+        run: |
+          [ -f version.properties ] || { echo "::error::version.properties غير موجود"; exit 1; }
+          VN="$(grep -E '^VERSION_NAME=' version.properties | cut -d= -f2- | tr -d '\r[:space:]')"
+          VC="$(grep -E '^VERSION_CODE=' version.properties | cut -d= -f2- | tr -d '\r[:space:]')"
+          [ -n "$VN" ] && [ -n "$VC" ] || { echo "::error::VERSION_NAME/VERSION_CODE ناقصان في version.properties"; exit 1; }
+          echo "VERSION_NAME_VALUE=$VN" >> "$GITHUB_ENV"
+          echo "VERSION_CODE_VALUE=$VC" >> "$GITHUB_ENV"
+          echo "APK_NAME=Al-Firdaws-Quran-v$VN.apk" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=v$VN" >> "$GITHUB_ENV"
+          echo "الإصدار: $VN (كود $VC)"
+          CJ="$(jq -r '.update.latest_version_name' config.json 2>/dev/null || true)"
+          if [ -n "$CJ" ] && [ "$CJ" != "$VN" ]; then
+            echo "::warning::config.json يحمل الإصدار $CJ بينما version.properties يحمل $VN — حدّثهما معاً"
+          fi
+
+      - name: 4. إعداد Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: 5. تثبيت FFmpeg (للصوت)
+        if: env.WITH_AUDIO == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg curl
+
+      # كاش بمفتاح فريد لكل تشغيل + restore-keys: يُكمل من آخر تقدّم محفوظ حتى لو انقطع تشغيل سابق
+      - name: 6. استرجاع آخر تقدّم محفوظ للصوت
+        if: env.WITH_AUDIO == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: app/src/main/assets/audio
+          key: audio-husary-opus-18k-v3-${{ github.run_id }}
+          restore-keys: |
+            audio-husary-opus-18k-v3-
+            audio-husary-opus-18k-v2-
+
+      - name: 7. تحميل الصوت وتحويله إلى Opus (يكمل من حيث توقف)
+        if: env.WITH_AUDIO == 'true'
+        continue-on-error: true
+        timeout-minutes: 180
+        run: |
+          SCRIPT="$(find . -name fetch_audio.sh -not -path './.git/*' | head -1)"
+          if [ -z "$SCRIPT" ]; then
+            echo "::error::لم أجد tools/fetch_audio.sh — تأكد أن المشروع يحتوي مجلد tools"
+            exit 1
+          fi
+          set -o pipefail
+          bash "$SCRIPT" 2>&1 | tee /tmp/audio_fetch.log
+
+      - name: 8. حفظ تقدّم الصوت في الكاش (حتى عند الفشل)
+        if: always() && env.WITH_AUDIO == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: app/src/main/assets/audio
+          key: audio-husary-opus-18k-v3-${{ github.run_id }}
+
+      - name: 9. التأكد من اكتمال الصوت قبل البناء
+        if: env.WITH_AUDIO == 'true'
+        run: |
+          N=$(find app/src/main/assets/audio -name '*.opus' 2>/dev/null | wc -l)
+          echo "ملفات opus: $N من 6236"
+          if [ "$N" -lt 6174 ]; then
+            [ -f /tmp/audio_fetch.log ] && tail -40 /tmp/audio_fetch.log
+            echo "::error::الصوت غير مكتمل ($N). أعد التشغيل ليكمل من الكاش، أو شغّل يدوياً مع with_audio=false لنسخة بلا صوت."
+            exit 1
+          fi
+
+      - name: 10. تجهيز Android SDK (API 36)
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
+
+      # Gradle 8.11.1 مطلوب لـ AGP 8.10.1؛ كاش الاعتماديات يديره setup-gradle
+      - name: 11. إعداد Gradle (مع الكاش)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: 12. تجهيز gradlew
+        run: |
+          if [ ! -f gradlew ] || [ ! -f gradle/wrapper/gradle-wrapper.jar ]; then
+            echo "لا يوجد Gradle Wrapper كامل — يُولَّد الآن (Gradle 8.11.1)"
+            gradle wrapper --gradle-version 8.11.1 --distribution-type bin
+          fi
+          chmod +x ./gradlew
+          ./gradlew --version | head -8
+          if [ -n "$ANDROID_HOME" ]; then echo "sdk.dir=$ANDROID_HOME" > local.properties; fi
+
+      - name: 13. التحقق من الأسرار وفك مفتاح التوقيع
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          # بدون هذا الفحص كان Gradle سيوقّع بمفتاح debug بصمت فلا يُثبَّت التحديث فوق النسخة القديمة
+          for v in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [ -z "${!v}" ]; then echo "::error::السر $v غير موجود في Settings ▸ Secrets and variables ▸ Actions"; exit 1; fi
+          done
+          echo "$KEYSTORE_BASE64" | base64 --decode > release.keystore
+          [ -s release.keystore ] || { echo "::error::فشل فك KEYSTORE_BASE64"; exit 1; }
+          echo "KEYSTORE_PATH=$GITHUB_WORKSPACE/release.keystore" >> "$GITHUB_ENV"
+
+      - name: 14. بناء APK موقّع (assembleRelease)
+        env:
+          # app/build.gradle.kts يقرأ هذه المتغيرات بالضبط
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set +e
+          ./gradlew assembleRelease --no-daemon --stacktrace --console=plain 2>&1 | tee /tmp/gradle.log
+          RC=${PIPESTATUS[0]}
+          set -e
+          if [ "$RC" -ne 0 ]; then
+            echo "================= سبب الفشل ================="
+            sed -n '/FAILURE:/,$p' /tmp/gradle.log | head -45
+            echo "============================================="
+          fi
+          exit $RC
+
+      - name: 15. حذف مفتاح التوقيع
+        if: always()
+        run: rm -f release.keystore "$RUNNER_TEMP/release.keystore"
+
+      - name: 16. فحص التوقيع وإعادة تسمية الـ APK
+        shell: bash
+        run: |
+          SRC="app/build/outputs/apk/release/app-release.apk"
+          [ -f "$SRC" ] || { echo "::error::لم يُنتج البناء $SRC"; ls -R app/build/outputs || true; exit 1; }
+          APKSIGNER="$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)"
+          "$APKSIGNER" verify --verbose --print-certs "$SRC" | grep -E "Verifies|Signer #1 certificate (DN|SHA-256)" || true
+          "$APKSIGNER" verify "$SRC"
+          mv "$SRC" "$APK_NAME"
+          sha256sum "$APK_NAME" | tee "$APK_NAME.sha256"
+          ls -lh "$APK_NAME"
+
+      - name: 17. التأكد أن الصوت داخل الـ APK
+        if: env.WITH_AUDIO == 'true'
+        run: |
+          N=$(unzip -l "$APK_NAME" | grep -c 'assets/audio/.*\.opus' || true)
+          echo "opus داخل APK: $N"
+          if [ "$N" -lt 6174 ]; then echo "::error::الصوت لم يُضمَّن في الـ APK ($N ملفاً)."; exit 1; fi
+
+      - name: 18. ملاحظات الإصدار
+        run: |
+          {
+            echo "القرآن الكريم — الإصدار $VERSION_NAME_VALUE (كود $VERSION_CODE_VALUE)"
+            echo
+            echo "- ملف مُوقّع بمفتاح الإصدار، يدعم الاستئناف عند انقطاع التحميل (HTTP Range)."
+            echo "- SHA-256:"
+            echo '```'
+            cat "$APK_NAME.sha256"
+            echo '```'
+          } > release_notes.md
+
+      # رابط مباشر عبر CDN يدعم استئناف التحميل (Range) في المتصفح أو مدير التنزيلات
+      - name: 19. نشر الـ APK في GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: القرآن الكريم ${{ env.RELEASE_TAG }}
+          body_path: release_notes.md
+          files: |
+            ${{ env.APK_NAME }}
+            ${{ env.APK_NAME }}.sha256
+          overwrite_files: true
+          make_latest: true
+          fail_on_unmatched_files: true
+
+      # نسخة احتياطية: بلا ضغط (الـ APK مضغوط أصلاً فالضغط مضيعة للوقت)
+      - name: 20. رفع نسخة احتياطية (Artifact)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Al-Firdaws-Quran-v${{ env.VERSION_NAME_VALUE }}
+          path: ${{ env.APK_NAME }}
+          compression-level: 0
+          if-no-files-found: error

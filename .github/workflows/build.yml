@@ -37,7 +37,6 @@ jobs:
       WITH_AUDIO: ${{ github.event_name == 'push' || inputs.with_audio }}
       INSTALL_TEST: ${{ github.event_name == 'push' || inputs.install_test }}
       BUILD_TYPE: ${{ inputs.build_type || 'debug' }}
-      # اختياري (Settings ▸ Secrets and variables ▸ Actions ▸ Variables): بصمة SHA-256 لشهادة النسخة المثبّتة
       EXPECTED_CERT_SHA256: ${{ vars.EXPECTED_CERT_SHA256 }}
 
     steps:
@@ -213,9 +212,11 @@ jobs:
             exit 1
           fi
 
-      # حزمة الصوت المنفصلة للنسخة الخفيفة: ملفات opus مخزَّنة بلا ضغط في جذر الـ ZIP (يطابق AudioPack.kt)
       - name: 13. تجهيز حزمة الصوت المنفصلة
         if: env.WITH_AUDIO == 'true'
         shell: bash
         run: |
           mkdir -p dist
+          (cd app/src/main/assets/audio && zip -q -0 -r "$GITHUB_WORKSPACE/dist/QuranAudio-Husary.zip" . -i '*.opus')
+          unzip -tq dist/QuranAudio-Husary.zip
+          ZN=$(unzip -l dist/QuranAudio-Husary.zip | grep -c '\.opus$' || true)

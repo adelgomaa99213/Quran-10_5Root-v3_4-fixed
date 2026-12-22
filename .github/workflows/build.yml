@@ -46,33 +46,33 @@ jobs:
         with:
           lfs: true
 
-      - name: 2. فك ضغط المشروع (البحث الشامل في المستودع)
+      - name: 2. فك ضغط المشروع أو نقله من المجلد الفرعي إلى الجذر
         shell: bash
         run: |
-          echo "=== محتويات المستودع المسحوبة ==="
-          find . -maxdepth 3 -not -path '*/.*'
-
           ZIP="$(find . -maxdepth 4 -type f -iname "*.zip" -not -path './.git/*' -not -path './.github/*' -printf '%T@ %p\n' | sort -nr | head -1 | cut -d' ' -f2-)"
 
-          if [ -z "$ZIP" ]; then
-            echo "::warning::لم يتم العثور على أي ملف .zip في المستودع! سيتم محاولة البناء من الملفات المفكوكة."
-          else
-            echo "✔ تم العثور على ملف المشروع المضغوط: $ZIP"
+          if [ -n "$ZIP" ]; then
+            echo "✔ تم العثور على ملف مضغوط: $ZIP — جارٍ فك الضغط..."
             rm -rf _unz && mkdir -p _unz
             unzip -q -o "$ZIP" -d _unz
             rm -rf _unz/__MACOSX
             SETTINGS="$(find _unz -maxdepth 8 \( -name settings.gradle.kts -o -name settings.gradle \) -print | awk '{ print gsub("/","/") " " $0 }' | sort -n | head -1 | cut -d' ' -f2-)"
             [ -n "$SETTINGS" ] || { echo "::error::لم أجد settings.gradle(.kts) داخل $ZIP"; exit 1; }
             SRC="$(dirname "$SETTINGS")"
-            echo "جذر المشروع داخل الأرشيف: $SRC"
             rsync -a --exclude='.github' --exclude='.git' "$SRC"/ ./
             rm -rf _unz
+          elif [ ! -f settings.gradle.kts ] && [ ! -f settings.gradle ]; then
+            SETTINGS="$(find . -maxdepth 4 \( -name settings.gradle.kts -o -name settings.gradle \) -not -path './.git/*' -print | awk '{ print gsub("/","/") " " $0 }' | sort -n | head -1 | cut -d' ' -f2-)"
+            [ -n "$SETTINGS" ] || { echo "::error::لم أجد settings.gradle(.kts) في الجذر أو المجلدات الفرعية"; exit 1; }
+            SRC="$(dirname "$SETTINGS")"
+            echo "✔ تم العثور على المشروع في المجلد الفرعي: $SRC — جارٍ نقله إلى الجذر..."
+            rsync -a --exclude='.github' --exclude='.git' "$SRC"/ ./
           fi
 
           { [ -f settings.gradle.kts ] || [ -f settings.gradle ]; } || { echo "::error::settings.gradle(.kts) غير موجود في الجذر"; exit 1; }
           [ -d app ] || { echo "::error::مجلد app/ غير موجود"; exit 1; }
           [ -f gradlew ] && chmod +x ./gradlew || true
-          echo "تم تجهيز المشروع: $(find app/src/main -type f | wc -l) ملفاً في app/src/main"
+          echo "✅ تم تجهيز المشروع بنجاح: $(find app/src/main -type f | wc -l) ملفاً في app/src/main"
 
       - name: 3. قراءة الإصدار ومعرّف التطبيق
         shell: bash
@@ -209,11 +209,3 @@ jobs:
           [ "$ZN" -ge 6174 ] || { echo "::error::الحزمة ناقصة ($ZN)"; exit 1; }
           ls -lh dist/QuranAudio-Husary.zip
 
-      - name: 14. تجهيز سكريبتات البناء والفحص
-        shell: bash
-        run: |
-          cat > /tmp/build_apk.sh <<'SH'
-          #!/usr/bin/env bash
-          KIND="$1"; OUT="$2"
-          TASK=assembleDebug; [ "$BUILD_TYPE" = "release" ] && TASK=assembleRelease
-          echo "[$KIND] المهمة: :app:$TASK"

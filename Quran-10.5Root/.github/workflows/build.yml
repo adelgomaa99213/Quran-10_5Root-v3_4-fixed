@@ -1,0 +1,204 @@
+name: Build QuranApp APK
+
+# تشغيل تلقائي عند كل رفع، أو تشغيل يدوي من تبويب Actions مع اختيار تضمين الصوت
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      with_audio:
+        description: "تجهيز حزمة الصوت الكاملة (ZIP منفصلة، 6236 ملفاً) — يأخذ وقتاً طويلاً"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      # الرفع التلقائي = نسخة كاملة بالصوت | التشغيل اليدوي = حسب ما تختاره
+      WITH_AUDIO: ${{ github.event_name == 'push' || inputs.with_audio }}
+
+    steps:
+      - name: 1. سحب كود المشروع
+        uses: actions/checkout@v4
+
+      # المشروع يُرفع كملف QuranApp.zip في جذر المستودع
+      - name: 2. فك ضغط QuranApp.zip
+        run: |
+          if [ ! -f "QuranApp.zip" ]; then
+            echo "لا يوجد QuranApp.zip — سيُبنى المشروع من الملفات الموجودة في المستودع"
+            exit 0
+          fi
+          rm -rf _unz && mkdir -p _unz
+          unzip -q "QuranApp.zip" -d _unz
+          # الأرشيف قد يحتوي مجلد QuranApp أو ملفات المشروع مباشرة
+          SRC=_unz/QuranApp
+          [ -d "$SRC" ] || SRC=_unz
+          # ننسخ كل شيء بما فيه .github حتى يصل تحديث الـ workflow نفسه مع الأرشيف
+          rsync -a "$SRC"/ .
+          rm -rf _unz
+          if [ ! -f settings.gradle.kts ]; then
+            echo "::error::لم أجد ملفات المشروع بعد فك الضغط — تأكد أن QuranApp.zip يحتوي المشروع كاملاً"
+            exit 1
+          fi
+          echo "تم فك الضغط: $(find app/src/main -type f | wc -l) ملفاً في app/src/main"
+          echo "سكربت الصوت: $(find . -name fetch_audio.sh -not -path './.git/*' | head -1)"
+
+      - name: 3. إعداد بيئة الجافا (JDK 17)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: 4. تثبيت أداة تحويل الصوت (FFmpeg)
+        if: env.WITH_AUDIO == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg curl
+
+      # الكاش بمفتاح فريد لكل تشغيل + restore-keys: يُسترجع آخر تقدّم محفوظ حتى لو انقطع التشغيل السابق
+      - name: 5. استرجاع آخر تقدّم محفوظ للصوت
+        if: env.WITH_AUDIO == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: app/src/main/assets/audio
+          key: audio-husary-opus-18k-v3-${{ github.run_id }}
+          restore-keys: |
+            audio-husary-opus-18k-v3-
+            audio-husary-opus-18k-v2-
+
+      - name: 6. تحميل الصوت وتحويله إلى Opus (يكمل من حيث توقف)
+        if: env.WITH_AUDIO == 'true'
+        continue-on-error: true      # الفشل هنا لا يمنع حفظ ما تم تحميله
+        timeout-minutes: 180
+        run: |
+          SCRIPT="$(find . -name fetch_audio.sh -not -path './.git/*' | head -1)"
+          echo "سكربت الصوت: ${SCRIPT:-غير موجود}"
+          if [ -z "$SCRIPT" ]; then
+            echo "::error::لم أجد fetch_audio.sh — تأكد أن الـ zip يحتوي مجلد tools"
+            exit 1
+          fi
+          if grep -q 'cdn.islamic.network' "$SCRIPT"; then
+            echo "السكربت محدّث ✔ (مصدران للصوت مع بديل تلقائي)"
+          else
+            echo "::warning::السكربت قديم (مصدر واحد) — استخدم أحدث QuranApp.zip"
+          fi
+          set -o pipefail
+          bash "$SCRIPT" 2>&1 | tee /tmp/audio_fetch.log
+
+      - name: 7. حفظ التقدّم في الكاش (يعمل دائماً حتى عند الفشل أو الإلغاء)
+        if: always() && env.WITH_AUDIO == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: app/src/main/assets/audio
+          key: audio-husary-opus-18k-v3-${{ github.run_id }}
+
+      - name: 8. التأكد من اكتمال الصوت قبل البناء
+        if: env.WITH_AUDIO == 'true'
+        run: |
+          N=$(find app/src/main/assets/audio -name '*.opus' 2>/dev/null | wc -l)
+          echo "ملفات opus: $N من 6236"
+          if [ "$N" -lt 6174 ]; then
+            echo "----- تشخيص -----"
+            echo "ffmpeg: $(command -v ffmpeg || echo 'غير مثبت')"
+            echo "curl:   $(command -v curl || echo 'غير مثبت')"
+            echo "محتوى المجلد (أول 5):"
+            ls app/src/main/assets/audio 2>/dev/null | head -5 || echo "(المجلد غير موجود)"
+            if [ -f /tmp/audio_fetch.log ]; then
+              echo "----- آخر 40 سطراً من سجل الصوت -----"
+              tail -40 /tmp/audio_fetch.log
+            else
+              echo "لا يوجد سجل للصوت — الخطوة 6 لم تعمل إطلاقاً"
+            fi
+            echo "::error::الصوت غير مكتمل ($N). أعد التشغيل ليكمل من الكاش، أو شغّل مع with_audio=false للحصول على نسخة خفيفة."
+            exit 1
+          fi
+
+      # الصوت لا يُدمج في الـ APK (يبقى خفيفاً ~3MB): يُضغط في ملف ZIP منفصل يستورده التطبيق من الإعدادات
+      - name: 8ب. تجهيز حزمة الصوت المضغوطة وإخراجها من الـ APK
+        if: env.WITH_AUDIO == 'true'
+        run: |
+          (cd app/src/main/assets/audio && zip -q -0 -r "$GITHUB_WORKSPACE/QuranAudio-Husary.zip" . -i '*.opus')
+          ls -lh QuranAudio-Husary.zip
+          unzip -l QuranAudio-Husary.zip | tail -1
+          rm -f app/src/main/assets/audio/*.opus
+
+      # لا يوجد gradlew في المشروع، لذلك نثبّت Gradle 8.7 (المطلوب لـ AGP 8.5.2)
+      # يضمن وجود Android SDK وأدوات البناء 34 مهما كانت صورة الـ runner
+      - name: 9أ. تجهيز Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-34 build-tools;34.0.0'
+
+      - name: 9ب. إعداد Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: 9ج. تجهيز مفتاح التوقيع (إن وُجدت الأسرار)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+            echo "BUILD_TASK=:app:assembleRelease" >> "$GITHUB_ENV"
+            echo "APK_PATH=app/build/outputs/apk/release/app-release.apk" >> "$GITHUB_ENV"
+            echo "تم تجهيز مفتاح التوقيع — سيُبنى إصدار Release موقّع"
+          else
+            echo "BUILD_TASK=:app:assembleDebug" >> "$GITHUB_ENV"
+            echo "APK_PATH=app/build/outputs/apk/debug/app-debug.apk" >> "$GITHUB_ENV"
+            echo "::warning::أسرار التوقيع غير مكتملة — سيُبنى إصدار Debug"
+          fi
+
+      - name: 10. بناء ملف APK
+        run: |
+          if [ -n "$ANDROID_HOME" ]; then echo "sdk.dir=$ANDROID_HOME" > local.properties; fi
+          echo "ANDROID_HOME=${ANDROID_HOME:-غير محدد}"
+          gradle --version | head -6
+          set +e
+          gradle $BUILD_TASK --stacktrace --no-daemon --console=plain 2>&1 | tee /tmp/gradle.log
+          RC=${PIPESTATUS[0]}
+          set -e
+          if [ "$RC" -ne 0 ]; then
+            echo ""
+            echo "================= سبب الفشل ================="
+            sed -n '/FAILURE:/,$p' /tmp/gradle.log | head -45
+            echo "============================================="
+          fi
+          exit $RC
+
+      - name: 11. التأكد أن الـ APK خفيف
+        run: |
+          ls -lh "$APK_PATH"
+          SZ=$(stat -c %s "$APK_PATH")
+          if [ "$SZ" -gt 60000000 ]; then
+            echo "::error::حجم الـ APK كبير ($SZ بايت) — يبدو أن الصوت دُمج داخله."
+            exit 1
+          fi
+
+      - name: 12. رفع ملف APK الجاهز للتحميل
+        uses: actions/upload-artifact@v4
+        with:
+          name: QuranApp-APK
+          path: ${{ env.APK_PATH }}
+          if-no-files-found: error
+
+      - name: 13. رفع حزمة الصوت المضغوطة (ZIP)
+        if: env.WITH_AUDIO == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: QuranAudio-Husary-Pack
+          path: QuranAudio-Husary.zip
+          compression-level: 0
+          if-no-files-found: error

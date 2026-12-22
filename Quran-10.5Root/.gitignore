@@ -1,0 +1,15 @@
+*.iml
+.gradle/
+local.properties
+.idea/
+build/
+.DS_Store
+# الصوت يُولَّد داخل GitHub Actions ولا يُرفع للمستودع
+app/src/main/assets/audio/*.opus
+app/src/main/assets/audio/*.mp3
+
+# مفاتيح التوقيع — سرّية
+*.jks
+*.keystore.b64
+release.jks.b64
+local.properties

@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "app": {
+    "package_name": "com.quranapp",
+    "name": "القرآن الكريم"
+  },
+  "maintenance": {
+    "enabled": false,
+    "title": "التطبيق تحت الصيانة",
+    "message": "نعمل على تحسين التطبيق، سيعود للعمل قريباً بإذن الله.",
+    "expected_end": "",
+    "allow_dismiss": false
+  },
+  "update": {
+    "latest_version_name": "3.1",
+    "latest_version_code": 5,
+    "min_supported_version_code": 1,
+    "force_update": false,
+    "title": "تحديث جديد متاح",
+    "message": "يتوفر إصدار جديد بتحسينات في الخط والفهرس والإشارات المرجعية.",
+    "changelog": [
+      "إشارة مرجعية في أعلى نافذة التفسير",
+      "سماكة خط أوضح وقابلة للضبط",
+      "شرح بالأسهم للتطبيق عند أول تشغيل",
+      "أشكال جديدة لإطار اسم السورة"
+    ],
+    "update_url": "https://play.google.com/store/apps/details?id=com.quranapp"
+  },
+  "store": {
+    "play_store_url": "https://play.google.com/store/apps/details?id=com.quranapp",
+    "direct_download_url": "",
+    "developer_page_url": "https://adelgomaasaad.lovable.app/",
+    "more_apps_url": "https://adelgomaasaad.lovable.app/"
+  },
+  "rating": {
+    "enabled": true,
+    "title": "قيّم التطبيق",
+    "message": "إن أعجبك التطبيق فقيّمه على المتجر، فتقييمك يساعد على وصوله لغيرك.",
+    "rate_url": "https://play.google.com/store/apps/details?id=com.quranapp",
+    "show_after_launches": 5,
+    "show_after_days": 3,
+    "remind_again_after_days": 14
+  },
+  "announcement": {
+    "enabled": false,
+    "id": "",
+    "title": "",
+    "message": "",
+    "url": ""
+  },
+  "support": {
+    "email": "",
+    "website": "https://adelgomaasaad.lovable.app/"
+  }
+}
